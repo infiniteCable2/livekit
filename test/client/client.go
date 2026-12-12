@@ -33,6 +33,7 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/pion/rtcp"
 	"github.com/pion/rtp"
+	"github.com/pion/transport/v5/packetio"
 	"github.com/pion/webrtc/v4"
 	"github.com/thoas/go-funk"
 	"go.uber.org/atomic"
@@ -65,7 +66,12 @@ type RTCClient struct {
 	subscriber              *rtc.PCTransport
 	enabledCodecs           []*livekit.Codec
 	forceRelay              bool
+	enableFlexFEC           bool
+	subscriberRTPFilter     func(pkt *rtp.Packet) bool
 	transportReady          chan struct{}
+
+	datachannelMaxReceiverBufferSize int
+
 	// sid => track
 	localTracks        map[string]webrtc.TrackLocal
 	trackSenders       map[string]*webrtc.RTPSender
@@ -116,13 +122,9 @@ type RTCClient struct {
 
 var (
 	// minimal settings only with stun server
-	rtcConf = webrtc.Configuration{
-		ICEServers: []webrtc.ICEServer{
-			{
-				URLs: []string{"stun:stun.l.google.com:19302"},
-			},
-		},
-	}
+	// Integration peers run locally; they must not contact public STUN servers.
+	rtcConf = webrtc.Configuration{}
+
 	extMimeMapping = map[string]string{
 		".ivf":  mime.MimeTypeVP8.String(),
 		".h264": mime.MimeTypeH264.String(),
@@ -143,6 +145,14 @@ type Options struct {
 	UseJoinRequestQueryParam  bool
 	RTCServicePath            string
 	ForceRelay                bool
+	EnableFlexFEC             bool
+	// SubscriberRTPFilter is called with every RTP packet received from the
+	// SFU before it reaches the receive buffer; returning false drops it.
+	// Used to simulate loss. The packet aliases the receive buffer, so clone
+	// anything that is kept.
+	SubscriberRTPFilter func(pkt *rtp.Packet) bool
+	// Zero keeps the normal SCTP receive window; slow-reader tests can reduce it.
+	DatachannelMaxReceiverBufferSize int
 }
 
 func NewWebSocketConn(host, token string, opts *Options) (*websocket.Conn, error) {
@@ -278,6 +288,9 @@ func NewRTCClient(conn *websocket.Conn, useSinglePeerConnection bool, opts *Opti
 		c.signalRequestInterceptor = opts.SignalRequestInterceptor
 		c.signalResponseInterceptor = opts.SignalResponseInterceptor
 		c.forceRelay = opts.ForceRelay
+		c.enableFlexFEC = opts.EnableFlexFEC
+		c.subscriberRTPFilter = opts.SubscriberRTPFilter
+		c.datachannelMaxReceiverBufferSize = opts.DatachannelMaxReceiverBufferSize
 	}
 
 	return c, nil
@@ -295,6 +308,24 @@ func (c *RTCClient) createTransport(rtcconf webrtc.Configuration) error {
 	conf.SettingEngine.SetAnsweringDTLSRole(webrtc.DTLSRoleClient)
 	ff := buffer.NewFactoryOfBufferFactory(500, 200)
 	conf.SetBufferFactory(ff.CreateBufferFactory())
+	if filter := c.subscriberRTPFilter; filter != nil {
+		getOrNew := conf.SettingEngine.BufferFactory
+		conf.SettingEngine.BufferFactory = func(kind packetio.BufferPacketType, ssrc uint32) io.ReadWriteCloser {
+			rw := getOrNew(kind, ssrc)
+			if kind != packetio.RTPBufferPacket {
+				return rw
+			}
+			return &filteredRTPWriter{ReadWriteCloser: rw, filter: filter}
+		}
+	}
+
+	if c.enableFlexFEC {
+		fecConfig := rtc.FlexFECDirectionConfig{
+			Enabled: true,
+		}
+		conf.Publisher.FlexFEC = fecConfig
+		conf.Subscriber.FlexFEC = fecConfig
+	}
 
 	//
 	// The signal targets are from point of view of server.
@@ -311,7 +342,7 @@ func (c *RTCClient) createTransport(rtcconf webrtc.Configuration) error {
 		IsOfferer:                        true,
 		IsSendSide:                       true,
 		Handler:                          publisherHandler,
-		DatachannelMaxReceiverBufferSize: 1500,
+		DatachannelMaxReceiverBufferSize: c.datachannelMaxReceiverBufferSize,
 		DatachannelSlowThreshold:         1024 * 1024 * 1024,
 		FireOnTrackBySdp:                 true,
 		EnableDataTracks:                 true,
@@ -399,7 +430,7 @@ func (c *RTCClient) createTransport(rtcconf webrtc.Configuration) error {
 			EnabledPublishCodecs:             c.enabledCodecs,
 			EnabledSubscribeCodecs:           c.enabledCodecs,
 			Handler:                          subscriberHandler,
-			DatachannelMaxReceiverBufferSize: 1500,
+			DatachannelMaxReceiverBufferSize: c.datachannelMaxReceiverBufferSize,
 			DatachannelSlowThreshold:         1024 * 1024 * 1024,
 			FireOnTrackBySdp:                 true,
 			EnableDataTracks:                 true,
@@ -1055,7 +1086,7 @@ func (c *RTCClient) PublishDataUnlabeled(data []byte) error {
 		return err
 	}
 
-	return c.publisher.SendDataMessageUnlabeled(data, true, "test")
+	return c.publisher.SendDataMessageUnlabeled(data)
 }
 
 func (c *RTCClient) PublishDataTrack() (writer TrackWriter, err error) {
@@ -1120,6 +1151,24 @@ func (c *RTCClient) GetPublishedTrackIDs() []string {
 		trackIDs = append(trackIDs, key)
 	}
 	return trackIDs
+}
+
+// SubscriberRemoteDescription returns the SDP the SFU last sent for the
+// subscriber connection.
+func (c *RTCClient) SubscriberRemoteDescription() *webrtc.SessionDescription {
+	if c.subscriber == nil {
+		return nil
+	}
+	return c.subscriber.CurrentRemoteDescription()
+}
+
+// SubscriberLocalDescription returns the SDP this client last sent for the
+// subscriber connection, i.e. what it negotiated.
+func (c *RTCClient) SubscriberLocalDescription() *webrtc.SessionDescription {
+	if c.subscriber == nil {
+		return nil
+	}
+	return c.subscriber.CurrentLocalDescription()
 }
 
 // LastAnswer return SDP of the last answer for the publisher connection
@@ -1388,6 +1437,12 @@ func (c *RTCClient) IsLocalCandidateRelaySelected() bool {
 	return false
 }
 
+// WriteSubscriberRTCP sends RTCP on the subscriber connection, for tests that
+// report reception statistics themselves.
+func (c *RTCClient) WriteSubscriberRTCP(packets []rtcp.Packet) error {
+	return c.subscriber.WriteRTCP(packets)
+}
+
 func (c *RTCClient) SendNacks(count int) {
 	var packets []rtcp.Packet
 	c.lock.Lock()
@@ -1443,4 +1498,19 @@ func createNegotiatedDataChannels(t *rtc.PCTransport) error {
 		Negotiated:     &negotiated,
 		ID:             &dataTrackID,
 	})
+}
+
+// filteredRTPWriter drops RTP packets rejected by filter before they reach
+// the wrapped receive buffer.
+type filteredRTPWriter struct {
+	io.ReadWriteCloser
+	filter func(pkt *rtp.Packet) bool
+}
+
+func (w *filteredRTPWriter) Write(raw []byte) (int, error) {
+	var pkt rtp.Packet
+	if err := pkt.Unmarshal(raw); err == nil && !w.filter(&pkt) {
+		return len(raw), nil
+	}
+	return w.ReadWriteCloser.Write(raw)
 }

@@ -19,6 +19,7 @@ import (
 	"github.com/pion/webrtc/v4"
 
 	"github.com/livekit/livekit-server/pkg/config"
+	"github.com/livekit/livekit-server/pkg/sfu"
 	"github.com/livekit/livekit-server/pkg/sfu/buffer"
 	act "github.com/livekit/livekit-server/pkg/sfu/rtpextension/abscapturetime"
 	dd "github.com/livekit/livekit-server/pkg/sfu/rtpextension/dependencydescriptor"
@@ -37,6 +38,8 @@ type WebRTCConfig struct {
 	Receiver      ReceiverConfig
 	Publisher     DirectionConfig
 	Subscriber    DirectionConfig
+
+	flexFEC config.FlexFECConfig
 }
 
 type ReceiverConfig struct {
@@ -57,10 +60,18 @@ type RTCPFeedbackConfig struct {
 type DirectionConfig struct {
 	RTPHeaderExtension RTPHeaderExtensionConfig
 	RTCPFeedback       RTCPFeedbackConfig
+	FlexFEC            FlexFECDirectionConfig
+	RTXBudget          sfu.RTXBudgetConfig
+}
+
+// FlexFECDirectionConfig enables flexfec-03 for a transport direction.
+type FlexFECDirectionConfig struct {
+	Enabled bool
 }
 
 func NewWebRTCConfig(conf *config.Config) (*WebRTCConfig, error) {
 	rtcConf := conf.RTC
+	flexFEC := rtcConf.FlexFEC
 
 	webRTCConfig, err := rtcconfig.NewWebRTCConfig(&rtcConf.RTCConfig, conf.Development)
 	if err != nil {
@@ -69,10 +80,6 @@ func NewWebRTCConfig(conf *config.Config) (*WebRTCConfig, error) {
 
 	// we don't want to use active TCP on a server, clients should be dialing
 	webRTCConfig.SettingEngine.DisableActiveTCP(true)
-
-	if rtcConf.UseICELite {
-		_ = webRTCConfig.SettingEngine.SetAnsweringDTLSRole(webrtc.DTLSRoleServer)
-	}
 
 	if rtcConf.PacketBufferSize == 0 {
 		rtcConf.PacketBufferSize = 500
@@ -84,33 +91,69 @@ func NewWebRTCConfig(conf *config.Config) (*WebRTCConfig, error) {
 		rtcConf.PacketBufferSizeAudio = rtcConf.PacketBufferSize
 	}
 
+	subscriberConfig := getSubscriberConfig(rtcConf.CongestionControl.UseSendSideBWEInterceptor || rtcConf.CongestionControl.UseSendSideBWE, flexFEC)
+	subscriberConfig.RTXBudget = rtcConf.RTXBudget
+
 	return &WebRTCConfig{
 		WebRTCConfig: *webRTCConfig,
 		Receiver: ReceiverConfig{
 			PacketBufferSizeVideo: rtcConf.PacketBufferSizeVideo,
 			PacketBufferSizeAudio: rtcConf.PacketBufferSizeAudio,
 		},
-		Publisher:  getPublisherConfig(false),
-		Subscriber: getSubscriberConfig(rtcConf.CongestionControl.UseSendSideBWEInterceptor || rtcConf.CongestionControl.UseSendSideBWE),
+		Publisher:  getPublisherConfig(false, flexFEC),
+		Subscriber: subscriberConfig,
+		flexFEC:    flexFEC,
 	}, nil
 }
 
+func (c *WebRTCConfig) DisableICELite() {
+	c.SettingEngine.SetLite(false)
+}
+
 func (c *WebRTCConfig) UpdatePublisherConfig(consolidated bool) {
-	c.Publisher = getPublisherConfig(consolidated)
+	c.Publisher = getPublisherConfig(consolidated, c.flexFEC)
 }
 
 func (c *WebRTCConfig) UpdateSubscriberConfig(ccConf config.CongestionControlConfig) {
-	c.Subscriber = getSubscriberConfig(ccConf.UseSendSideBWEInterceptor || ccConf.UseSendSideBWE)
+	rtxBudget := c.Subscriber.RTXBudget
+	c.Subscriber = getSubscriberConfig(ccConf.UseSendSideBWEInterceptor || ccConf.UseSendSideBWE, c.flexFEC)
+	c.Subscriber.RTXBudget = rtxBudget
+}
+
+// SetFlexFEC replaces the FlexFEC settings of this config, for example with
+// per-session values. It updates both directions now and is kept for later
+// UpdatePublisherConfig and UpdateSubscriberConfig calls, so the order of the
+// calls does not matter. Upstream also applies to the buffer factory, set
+// before or after this call, so that the publisher's buffers use the repairs
+// the session negotiates. Call it before the session creates buffers.
+func (c *WebRTCConfig) SetFlexFEC(flexFEC config.FlexFECConfig) {
+	c.flexFEC = flexFEC
+	c.Publisher.FlexFEC.Enabled = flexFEC.UpstreamEnabled
+	c.Subscriber.FlexFEC.Enabled = flexFEC.DownstreamEnabled
+	if c.BufferFactory != nil {
+		c.BufferFactory.SetFlexFECEnabled(flexFEC.UpstreamEnabled)
+	}
+}
+
+// FlexFEC returns the FlexFEC settings of this config.
+func (c *WebRTCConfig) FlexFEC() config.FlexFECConfig {
+	return c.flexFEC
 }
 
 func (c *WebRTCConfig) SetBufferFactory(factory *buffer.Factory) {
 	c.BufferFactory = factory
+	// buffers follow this config's upstream FlexFEC, which SetFlexFEC can set per session
+	factory.SetFlexFECEnabled(c.flexFEC.UpstreamEnabled)
 	c.SettingEngine.BufferFactory = factory.GetOrNew
 }
 
-func getPublisherConfig(consolidated bool) DirectionConfig {
+func getPublisherConfig(consolidated bool, flexFEC config.FlexFECConfig) DirectionConfig {
+	publisherFlexFEC := FlexFECDirectionConfig{
+		Enabled: flexFEC.UpstreamEnabled,
+	}
 	if consolidated {
 		return DirectionConfig{
+			FlexFEC: publisherFlexFEC,
 			RTPHeaderExtension: RTPHeaderExtensionConfig{
 				Audio: []string{
 					sdp.SDESMidURI,
@@ -145,6 +188,7 @@ func getPublisherConfig(consolidated bool) DirectionConfig {
 	}
 
 	return DirectionConfig{
+		FlexFEC: publisherFlexFEC,
 		RTPHeaderExtension: RTPHeaderExtensionConfig{
 			Audio: []string{
 				sdp.SDESMidURI,
@@ -176,8 +220,9 @@ func getPublisherConfig(consolidated bool) DirectionConfig {
 	}
 }
 
-func getSubscriberConfig(enableTWCC bool) DirectionConfig {
+func getSubscriberConfig(enableTWCC bool, flexFEC config.FlexFECConfig) DirectionConfig {
 	subscriberConfig := DirectionConfig{
+		FlexFEC: FlexFECDirectionConfig{Enabled: flexFEC.DownstreamEnabled},
 		RTPHeaderExtension: RTPHeaderExtensionConfig{
 			Video: []string{
 				dd.ExtensionURI,

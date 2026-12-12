@@ -35,11 +35,13 @@ const (
 
 	InitPacketBufferSizeVideo = 300
 	InitPacketBufferSizeAudio = 70
+
+	// An unpaired FEC repair stream only needs a short bridge until its primary
+	// stream appears. The decoder itself retains at most this many FEC states.
+	maxPendingFECRepairPackets = 100
 )
 
-var (
-	errInvalidCodec = errors.New("invalid codec")
-)
+var errInvalidCodec = errors.New("invalid codec")
 
 var _ BufferProvider = (*Buffer)(nil)
 
@@ -73,6 +75,9 @@ type Buffer struct {
 	primaryBufferForRTX *Buffer
 	rtxPktBuf           []byte
 
+	primaryBufferForFEC *Buffer
+	isFECRepair         bool
+
 	streamInfoProbe       *StreamInfoProbe
 	warnedPendingOverflow bool
 }
@@ -101,6 +106,9 @@ func NewBuffer(ssrc uint32, maxVideoPkts, maxAudioPkts int) *Buffer {
 		LoggerComponents:   []string{sutils.ComponentPub, sutils.ComponentSFU},
 		SendPLI:            b.sendPLI,
 		IsReportingEnabled: true,
+		// a stream resuming after a gap, e. g. a layer after a dynacast pause, can have a
+		// dependency descriptor frame number more than half the 16 bit range away
+		IsDDRestartEnabled: true,
 	})
 	return b
 }
@@ -132,26 +140,23 @@ func (b *Buffer) Bind(params webrtc.RTPParameters, codec webrtc.RTPCodecCapabili
 		return err
 	}
 
-	b.lastReportAt = mono.UnixNano()
+	now := mono.UnixNano()
+	b.lastReportAt = now
 
 	if len(b.pPackets) != 0 {
 		b.logger.Debugw("releasing queued packets on bind", "count", len(b.pPackets))
 	}
-	var rtcpPackets []rtcp.Packet
 	for _, pp := range b.pPackets {
-		rtcpPackets = append(rtcpPackets, b.calc(pp.packet, nil, pp.arrivalTime, true, false)...)
+		b.ingestLocked(pp.packet, nil, pp.arrivalTime, true, false)
 	}
 	b.pPackets = nil
+
+	rtcpPackets := b.getRTCPPackets(now)
 
 	b.isBound = true
 	b.Unlock()
 
-	if len(rtcpPackets) != 0 {
-		if cb := b.getOnRtcpFeedback(); cb != nil {
-			cb(rtcpPackets)
-		}
-	}
-
+	b.packetPostProcess(rtcpPackets)
 	return nil
 }
 
@@ -202,18 +207,32 @@ func (b *Buffer) Write(pkt []byte) (n int, err error) {
 		return
 	}
 
-	if !b.isBound {
-		packet := make([]byte, len(pkt))
-		copy(packet, pkt)
+	// handle FlexFEC packet
+	if pb := b.primaryBufferForFEC; pb != nil {
+		b.Unlock()
 
+		// skip padding only packets
+		if rtpPacket.Padding && len(rtpPacket.Payload) == 0 {
+			return
+		}
+
+		pb.writeFEC(rtpPacket, now)
+		return
+	}
+
+	if !b.isBound {
 		if len(b.pPackets) == 0 {
 			b.logger.Debugw("received first packet")
 		}
 
-		startIdx := 0
-		overflow := len(b.pPackets) - max(b.BufferBase.MaxVideoPkts(), b.BufferBase.MaxAudioPkts())
-		if overflow > 0 {
-			startIdx = overflow
+		pendingLimit := max(b.BufferBase.MaxVideoPkts(), b.BufferBase.MaxAudioPkts())
+		if b.isFECRepair {
+			pendingLimit = min(pendingLimit, maxPendingFECRepairPackets)
+		}
+		pendingLimit = max(pendingLimit, 1)
+		if overflow := len(b.pPackets) - pendingLimit + 1; overflow > 0 {
+			clear(b.pPackets[:overflow])
+			b.pPackets = b.pPackets[overflow:]
 
 			// a stream that keeps arriving but never binds drops every packet from here
 			// on; for an RTX stream it means the pairing was never established
@@ -226,7 +245,10 @@ func (b *Buffer) Write(pkt []byte) (n int, err error) {
 				)
 			}
 		}
-		b.pPackets = append(b.pPackets[startIdx:], pendingPacket{
+
+		packet := make([]byte, len(pkt))
+		copy(packet, pkt)
+		b.pPackets = append(b.pPackets, pendingPacket{
 			packet:      packet,
 			arrivalTime: now,
 		})
@@ -236,14 +258,12 @@ func (b *Buffer) Write(pkt []byte) (n int, err error) {
 		return
 	}
 
-	rtcpPackets := b.calc(pkt, rtpPacket, now, false, false)
+	b.ingestLocked(pkt, rtpPacket, now, false, false)
+
+	rtcpPackets := b.getRTCPPackets(now)
 	b.Unlock()
 
-	if len(rtcpPackets) != 0 {
-		if cb := b.getOnRtcpFeedback(); cb != nil {
-			cb(rtcpPackets)
-		}
-	}
+	b.packetPostProcess(rtcpPackets)
 	return
 }
 
@@ -327,24 +347,16 @@ func (b *Buffer) NotifyRTX(ssrc uint32, repairSSRC uint32, rsid string) {
 }
 
 func (b *Buffer) writeRTX(rtxPkt *rtp.Packet, arrivalTime int64) {
-	rtcpPackets := b.writeRTXLocked(rtxPkt, arrivalTime)
-	if len(rtcpPackets) != 0 {
-		if cb := b.getOnRtcpFeedback(); cb != nil {
-			cb(rtcpPackets)
-		}
-	}
-}
-
-func (b *Buffer) writeRTXLocked(rtxPkt *rtp.Packet, arrivalTime int64) []rtcp.Packet {
 	b.Lock()
-	defer b.Unlock()
 	if !b.isBound {
-		return nil
+		b.Unlock()
+		return
 	}
 
 	if rtxPkt.PayloadType != b.rtxPayloadType {
 		b.logger.Debugw("unexpected rtx payload type", "expected", b.rtxPayloadType, "actual", rtxPkt.PayloadType)
-		return nil
+		b.Unlock()
+		return
 	}
 
 	if b.rtxPktBuf == nil {
@@ -353,7 +365,8 @@ func (b *Buffer) writeRTXLocked(rtxPkt *rtp.Packet, arrivalTime int64) []rtcp.Pa
 
 	if len(rtxPkt.Payload) < 2 {
 		b.logger.Warnw("rtx payload too short", nil, "size", len(rtxPkt.Payload))
-		return nil
+		b.Unlock()
+		return
 	}
 
 	repairedPkt := *rtxPkt
@@ -364,10 +377,91 @@ func (b *Buffer) writeRTXLocked(rtxPkt *rtp.Packet, arrivalTime int64) []rtcp.Pa
 	n, err := repairedPkt.MarshalTo(b.rtxPktBuf)
 	if err != nil {
 		b.logger.Errorw("could not marshal repaired packet", err, "ssrc", b.BufferBase.SSRC(), "sn", repairedPkt.SequenceNumber)
-		return nil
+		b.Unlock()
+		return
 	}
 
-	return b.calc(b.rtxPktBuf[:n], &repairedPkt, arrivalTime, false, true)
+	// the repaired packet is not the media FlexFEC protected, see markRTXRepairedLocked.
+	// Mark it before ingesting, as ingestion feeds media to the FEC decoder.
+	b.markRTXRepairedLocked(repairedPkt.SequenceNumber)
+	b.ingestLocked(b.rtxPktBuf[:n], &repairedPkt, arrivalTime, false, true)
+
+	rtcpPackets := b.getRTCPPackets(arrivalTime)
+	b.Unlock()
+
+	b.packetPostProcess(rtcpPackets)
+}
+
+func (b *Buffer) SetPrimaryBufferForFEC(primaryBuffer *Buffer) {
+	b.Lock()
+	b.primaryBufferForFEC = primaryBuffer
+	pkts := b.pPackets
+	b.pPackets = nil
+	ssrc := b.BufferBase.SSRC()
+	b.Unlock()
+
+	// Let the primary know the repair stream SSRC so its decoder is ready
+	// before the first FEC packet arrives.
+	primaryBuffer.SetFECSSRC(ssrc)
+
+	for _, pp := range pkts {
+		var rtpPacket rtp.Packet
+		err := rtpPacket.Unmarshal(pp.packet)
+		if err != nil {
+			continue
+		}
+		if rtpPacket.Padding && len(rtpPacket.Payload) == 0 {
+			continue
+		}
+		primaryBuffer.writeFEC(&rtpPacket, pp.arrivalTime)
+	}
+}
+
+func (b *Buffer) setFECRepairBufferLimit() {
+	b.Lock()
+	defer b.Unlock()
+
+	b.isFECRepair = true
+	if len(b.pPackets) <= maxPendingFECRepairPackets {
+		return
+	}
+
+	// Pairing can be announced after repair packets start arriving. Compact the
+	// retained tail so both the dropped packet bytes and oversized slice backing
+	// array become collectible.
+	start := len(b.pPackets) - maxPendingFECRepairPackets
+	retained := make([]pendingPacket, maxPendingFECRepairPackets)
+	copy(retained, b.pPackets[start:])
+	clear(b.pPackets)
+	b.pPackets = retained
+}
+
+// writeFEC accounts for transport feedback on the coupled repair stream.
+// BufferBase handles decoding and injecting recovered media packets.
+func (b *Buffer) writeFEC(fecPkt *rtp.Packet, arrivalTime int64) {
+	b.Lock()
+	if !b.isBound {
+		b.Unlock()
+		return
+	}
+
+	// the FEC stream is never bound in pion, run its TWCC accounting here so
+	// publisher send side BWE sees the FEC packets acked. The repair stream
+	// shares the media m-line, extension ids match the primary stream.
+	if b.twcc != nil && b.twccExtID != 0 {
+		if ext := fecPkt.GetExtension(b.twccExtID); len(ext) >= 2 {
+			b.twcc.Push(fecPkt.SSRC, binary.BigEndian.Uint16(ext[0:2]), arrivalTime, fecPkt.Marker)
+		}
+	}
+
+	if !b.BufferBase.HandleFECPacketLocked(fecPkt, arrivalTime) {
+		b.Unlock()
+		return
+	}
+	rtcpPackets := b.getRTCPPackets(arrivalTime)
+	b.Unlock()
+
+	b.packetPostProcess(rtcpPackets)
 }
 
 func (b *Buffer) Read(buff []byte) (n int, err error) {
@@ -444,7 +538,11 @@ func (b *Buffer) sendPLI() {
 	}
 }
 
-func (b *Buffer) calc(rawPkt []byte, rtpPacket *rtp.Packet, arrivalTime int64, isBuffered bool, isRTX bool) []rtcp.Packet {
+// ingestLocked runs a packet through the incoming packet pipeline, updating RTP
+// stats, NACK state and the packet bucket. It intentionally does not generate
+// RTCP so that FEC recovery can update NACK state before feedback is generated
+// once. Must be called with the buffer lock held.
+func (b *Buffer) ingestLocked(rawPkt []byte, rtpPacket *rtp.Packet, arrivalTime int64, isBuffered bool, isRTX bool) {
 	b.BufferBase.HandleIncomingPacketLocked(
 		rawPkt,
 		rtpPacket,
@@ -454,8 +552,18 @@ func (b *Buffer) calc(rawPkt []byte, rtpPacket *rtp.Packet, arrivalTime int64, i
 		nil,
 		0,
 	)
+}
 
-	return b.getRTCPPackets(arrivalTime)
+// packetPostProcess runs processing after a packet is handled.
+// `rtcpPackets` should be RTCP feedback from the current NACK state, which
+// already reflects any FEC recovery performed during this write.
+// This is to ensure that packets recovered via FEC is not NACKed.
+func (b *Buffer) packetPostProcess(rtcpPackets []rtcp.Packet) {
+	if len(rtcpPackets) != 0 {
+		if cb := b.getOnRtcpFeedback(); cb != nil {
+			cb(rtcpPackets)
+		}
+	}
 }
 
 func (b *Buffer) getRTCPPackets(arrivalTime int64) []rtcp.Packet {
