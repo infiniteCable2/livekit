@@ -16,8 +16,10 @@ package rtc
 
 import (
 	"fmt"
+	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -361,4 +363,217 @@ func TestDataTrackCloseNotifiesUnpublish(t *testing.T) {
 	require.Equal(t, 1, dt.CloseCallCount())
 	require.Equal(t, 1, listener.OnDataTrackUnpublishedCallCount())
 	require.Empty(t, manager.GetPublishedDataTracks())
+}
+func TestDataTrackDemand(t *testing.T) {
+	var (
+		lock     sync.Mutex
+		reported []bool
+	)
+	requireReported := func(expected ...bool) {
+		require.Eventually(t, func() bool {
+			lock.Lock()
+			defer lock.Unlock()
+			return slices.Equal(expected, reported)
+		}, time.Second, 10*time.Millisecond)
+	}
+
+	dt := NewDataTrack(
+		DataTrackParams{
+			Logger:              logger.GetLogger(),
+			ParticipantID:       func() livekit.ParticipantID { return "pubID" },
+			ParticipantIdentity: "pub",
+			OnDemandChanged: func(hasSubscribers bool) {
+				lock.Lock()
+				reported = append(reported, hasSubscribers)
+				lock.Unlock()
+			},
+		},
+		&livekit.DataTrackInfo{
+			PubHandle: 1,
+			Sid:       "DTR_test",
+			Name:      "test",
+		},
+	)
+	defer dt.Close()
+
+	sub := newTestDataTrackSubscriber("subID", "sub", false)
+	_, err := dt.AddSubscriber(sub)
+	require.NoError(t, err)
+	dt.RemoveSubscriber(sub.ID())
+
+	dt.StartDemandUpdates()
+	requireReported(false)
+
+	_, err = dt.AddSubscriber(sub)
+	require.NoError(t, err)
+	dt.NotifySubscriptionNode("nodeB", true)
+	dt.RemoveSubscriber(sub.ID())
+	requireReported(false, true)
+
+	dt.NotifySubscriptionNode("nodeB", false)
+	requireReported(false, true, false)
+
+	dt.NotifySubscriptionNode("nodeB", true)
+	dt.NotifySubscriptionNode("nodeC", true)
+	requireReported(false, true, false, true)
+	dt.ClearSubscriberNodes()
+	requireReported(false, true, false, true, false)
+}
+
+func TestDataTrackGetAllSubscribers(t *testing.T) {
+	dt := NewDataTrack(
+		DataTrackParams{
+			Logger:              logger.GetLogger(),
+			ParticipantID:       func() livekit.ParticipantID { return "pubID" },
+			ParticipantIdentity: "pub",
+		},
+		&livekit.DataTrackInfo{
+			PubHandle: 1,
+			Sid:       "DTR_test",
+			Name:      "test",
+		},
+	)
+	defer dt.Close()
+
+	require.Empty(t, dt.GetAllSubscribers())
+
+	subA := newTestDataTrackSubscriber("subA", "a", false)
+	subB := newTestDataTrackSubscriber("subB", "b", false)
+	for _, sub := range []*typesfakes.FakeLocalParticipant{subA, subB} {
+		_, err := dt.AddSubscriber(sub)
+		require.NoError(t, err)
+	}
+	require.ElementsMatch(t, []livekit.ParticipantID{subA.ID(), subB.ID()}, dt.GetAllSubscribers())
+
+	dt.RemoveSubscriber(subA.ID())
+	require.Equal(t, []livekit.ParticipantID{subB.ID()}, dt.GetAllSubscribers())
+}
+
+func newDemandRecordingDataTrack(t *testing.T, offDelay time.Duration) (*DataTrack, func() []bool) {
+	var (
+		lock     sync.Mutex
+		reported []bool
+	)
+	dt := NewDataTrack(
+		DataTrackParams{
+			Logger:              logger.GetLogger(),
+			ParticipantID:       func() livekit.ParticipantID { return "pubID" },
+			ParticipantIdentity: "pub",
+			OnDemandChanged: func(hasSubscribers bool) {
+				lock.Lock()
+				reported = append(reported, hasSubscribers)
+				lock.Unlock()
+			},
+			DynacastPauseDelay: offDelay,
+		},
+		&livekit.DataTrackInfo{PubHandle: 1, Sid: "DTR_test", Name: "test"},
+	)
+	t.Cleanup(dt.Close)
+	return dt, func() []bool {
+		lock.Lock()
+		defer lock.Unlock()
+		return slices.Clone(reported)
+	}
+}
+
+// The publisher is told the track has no subscribers only once it has had none for the
+// off delay, so a subscriber that leaves and comes back does not stop the data.
+func TestDataTrackDemandOffDelay(t *testing.T) {
+	const offDelay = 200 * time.Millisecond
+	dt, reported := newDemandRecordingDataTrack(t, offDelay)
+	dt.StartDemandUpdates()
+	sub := newTestDataTrackSubscriber("subID", "sub", false)
+
+	_, err := dt.AddSubscriber(sub)
+	require.NoError(t, err)
+	require.Eventually(t, func() bool { return slices.Equal([]bool{false, true}, reported()) }, time.Second, 5*time.Millisecond)
+
+	// leaves and comes back within the delay: nothing reported
+	dt.RemoveSubscriber(sub.ID())
+	time.Sleep(offDelay / 2)
+	_, err = dt.AddSubscriber(sub)
+	require.NoError(t, err)
+	time.Sleep(offDelay)
+	require.Equal(t, []bool{false, true}, reported())
+
+	// a subscriber on another node also keeps the data flowing
+	dt.NotifySubscriptionNode("nodeB", true)
+	dt.RemoveSubscriber(sub.ID())
+	time.Sleep(offDelay * 3 / 2)
+	require.Equal(t, []bool{false, true}, reported())
+
+	// gone for longer than the delay: reported once
+	start := time.Now()
+	dt.NotifySubscriptionNode("nodeB", false)
+	require.Eventually(t, func() bool { return slices.Equal([]bool{false, true, false}, reported()) }, time.Second, 5*time.Millisecond)
+	require.GreaterOrEqual(t, time.Since(start), offDelay)
+}
+
+// After a migration, the publisher keeps sending until the subscriber nodes report again,
+// and stops only if none does within the wait.
+func TestDataTrackDemandAfterMigration(t *testing.T) {
+	const wait = 200 * time.Millisecond
+
+	t.Run("a subscriber node reports within the wait", func(t *testing.T) {
+		dt, reported := newDemandRecordingDataTrack(t, 0)
+		dt.StartDemandUpdatesDeferred(wait)
+		require.Eventually(t, func() bool { return slices.Equal([]bool{true}, reported()) }, time.Second, 5*time.Millisecond)
+
+		dt.NotifySubscriptionNode("nodeB", true)
+		time.Sleep(wait * 3 / 2)
+		require.Equal(t, []bool{true}, reported())
+
+		// later changes follow the normal rules
+		dt.NotifySubscriptionNode("nodeB", false)
+		require.Eventually(t, func() bool { return slices.Equal([]bool{true, false}, reported()) }, time.Second, 5*time.Millisecond)
+	})
+
+	t.Run("no subscriber node reports", func(t *testing.T) {
+		dt, reported := newDemandRecordingDataTrack(t, 0)
+		start := time.Now()
+		dt.StartDemandUpdatesDeferred(wait)
+		require.Eventually(t, func() bool { return slices.Equal([]bool{true, false}, reported()) }, time.Second, 5*time.Millisecond)
+		require.GreaterOrEqual(t, time.Since(start), wait)
+	})
+
+	t.Run("a node that reports no subscribers does not cut the wait short", func(t *testing.T) {
+		dt, reported := newDemandRecordingDataTrack(t, 0)
+		dt.StartDemandUpdatesDeferred(wait)
+		dt.NotifySubscriptionNode("nodeB", false)
+		time.Sleep(wait / 2)
+		require.Equal(t, []bool{true}, reported())
+
+		// another node, slower to report, still finds the track on
+		dt.NotifySubscriptionNode("nodeC", true)
+		time.Sleep(wait)
+		require.Equal(t, []bool{true}, reported())
+	})
+
+	t.Run("already has a local subscriber", func(t *testing.T) {
+		dt, reported := newDemandRecordingDataTrack(t, 0)
+		_, err := dt.AddSubscriber(newTestDataTrackSubscriber("subID", "sub", false))
+		require.NoError(t, err)
+		dt.StartDemandUpdatesDeferred(wait)
+		time.Sleep(wait * 3 / 2)
+		require.Equal(t, []bool{true}, reported())
+	})
+}
+
+func TestDataTrackResendDemand(t *testing.T) {
+	dt, reported := newDemandRecordingDataTrack(t, time.Hour)
+
+	// nothing to resend before demand updates start
+	dt.ResendDemand()
+	time.Sleep(20 * time.Millisecond)
+	require.Empty(t, reported())
+
+	dt.StartDemandUpdates()
+	dt.NotifySubscriptionNode("nodeB", true)
+	dt.ResendDemand()
+	require.Eventually(t, func() bool { return slices.Equal([]bool{false, true, true}, reported()) }, time.Second, 5*time.Millisecond)
+
+	// while the off delay runs, the publisher was last told there are subscribers
+	dt.NotifySubscriptionNode("nodeB", false)
+	dt.ResendDemand()
+	require.Eventually(t, func() bool { return slices.Equal([]bool{false, true, true, true}, reported()) }, time.Second, 5*time.Millisecond)
 }

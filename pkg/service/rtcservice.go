@@ -393,7 +393,11 @@ func (s *RTCService) serve(w http.ResponseWriter, r *http.Request, needsJoinRequ
 
 	roomName, pi, code, err = s.validateInternal(pLogger, r, needsJoinRequest, false)
 	if err != nil {
-		prometheus.IncrementParticipantJoinValidationFail(1)
+		if code >= http.StatusInternalServerError {
+			prometheus.IncrementParticipantJoinValidationServerFail(1)
+		} else {
+			prometheus.IncrementParticipantJoinValidationFail(1)
+		}
 		resolveLogger(true)
 		HandleError(w, r, code, err, getLoggerFields()...)
 		return
@@ -732,6 +736,14 @@ func drainMessageSource(source routing.MessageSource, timeout time.Duration, wri
 			return false
 		}
 	}
+}
+
+// HasConnections reports whether any signaling WebSocket is open on this node, including those
+// relayed to rooms on other nodes.
+func (s *RTCService) HasConnections() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.connections) > 0
 }
 
 func (s *RTCService) DrainConnections(interval time.Duration, force bool) {

@@ -83,6 +83,10 @@ const (
 	migrationWaitDuration              = 3 * time.Second
 	migrationWaitContinuousMsgDuration = 2 * time.Second
 
+	// how long a migrated data track is kept on while the subscriber nodes report again,
+	// as long as video waits for its first quality update
+	dataTrackMigrationDemandWait = 10 * time.Second
+
 	cMaxPendingTracks       = 20
 	cMaxPendingQueuedTracks = 3
 	cMaxReleasedTracks      = 32
@@ -221,6 +225,7 @@ type ParticipantParams struct {
 	ReconnectOnDataChannelError       bool
 	VersionGenerator                  utils.TimedVersionGenerator
 	DisableDynacast                   bool
+	DisableDataTrackDynacast          bool
 	SubscriberAllowPause              bool
 	SubscriptionLimitAudio            int32
 	SubscriptionLimitVideo            int32
@@ -1602,10 +1607,16 @@ func (p *ParticipantImpl) SetMigrateInfo(
 					p.params.Reporter,
 					p.bytesStatsGroup,
 				),
+				DemandNotifyQueue:  p.UpDataTrackManager.DemandNotifyQueue(),
+				DynacastPauseDelay: p.params.VideoConfig.DynacastPauseDelay,
+				OnDemandChanged: func(hasSubscribers bool) {
+					p.onDataTrackDemandChange(dti.PubHandle, hasSubscribers)
+				},
 			},
 			dti,
 		)
 		p.UpDataTrackManager.AddPublishedDataTrack(dt)
+		dt.StartDemandUpdatesDeferred(dataTrackMigrationDemandWait)
 	}
 
 	if len(mediaTracks) != 0 || len(dataTracks) != 0 {
@@ -3229,6 +3240,17 @@ func (p *ParticipantImpl) onSubscribedAudioCodecChange(
 	return p.sendSubscribedAudioCodecUpdate(subscribedAudioCodecUpdate)
 }
 
+func (p *ParticipantImpl) onDataTrackDemandChange(pubHandle uint32, hasSubscribers bool) error {
+	if p.params.DisableDynacast || p.params.DisableDataTrackDynacast {
+		return nil
+	}
+
+	return p.sendDataTrackDemandUpdate(&livekit.DataTrackDemandUpdate{
+		PubHandle:      pubHandle,
+		HasSubscribers: hasSubscribers,
+	})
+}
+
 // releasePendingTrackLocked drops every pending entry of a track whose media never arrived,
 // so it stops counting against cMaxPendingTracks. Must be called with pendingTracksLock held.
 func (p *ParticipantImpl) releasePendingTrackLocked(trackID livekit.TrackID, extraCids ...string) {
@@ -4459,7 +4481,7 @@ func (p *ParticipantImpl) IssueFullReconnect(reason types.ParticipantCloseReason
 		scr = types.SignallingCloseReasonFullReconnectSubscriptionError
 	case types.ParticipantCloseReasonDataChannelError:
 		scr = types.SignallingCloseReasonFullReconnectDataChannelError
-	case types.ParticipantCloseReasonNegotiateFailed:
+	case types.ParticipantCloseReasonNegotiateFailed, types.ParticipantCloseReasonMigrationSyncStateTimeout:
 		scr = types.SignallingCloseReasonFullReconnectNegotiateFailed
 	}
 	p.CloseSignalConnection(scr)
@@ -4953,6 +4975,13 @@ func (p *ParticipantImpl) MoveToRoom(params types.MoveToRoomParams) {
 		// clear the subscriber node max quality/audio codecs as the remote quality notify
 		// from source room would not reach the moving out participant.
 		track.(types.LocalMediaTrack).ClearSubscriberNodes()
+	}
+
+	for _, track := range p.UpDataTrackManager.GetPublishedDataTracks() {
+		for _, sub := range track.GetAllSubscribers() {
+			track.RemoveSubscriber(sub)
+		}
+		track.ClearSubscriberNodes()
 	}
 
 	p.LeaveSession(func() {
